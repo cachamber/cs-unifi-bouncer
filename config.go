@@ -1,6 +1,10 @@
 package main
 
 import (
+	"fmt"
+	"os"
+	"strings"
+
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 
@@ -42,6 +46,7 @@ func initConfig() {
 	viper.BindEnv("log_level")
 	viper.SetDefault("log_level", "info")
 	viper.BindEnv("crowdsec_bouncer_api_key")
+	viper.BindEnv("crowdsec_bouncer_api_key_file")
 	viper.BindEnv("crowdsec_url")
 	viper.SetDefault("crowdsec_url", "http://crowdsec:8080/")
 	viper.BindEnv("crowdsec_update_interval")
@@ -52,8 +57,10 @@ func initConfig() {
 	viper.SetDefault("crowdsec_skip_tls_verify", "false")
 	viper.BindEnv("unifi_host")
 	viper.BindEnv("unifi_api_key")
+	viper.BindEnv("unifi_api_key_file")
 	viper.BindEnv("unifi_user")
 	viper.BindEnv("unifi_pass")
+	viper.BindEnv("unifi_pass_file")
 	viper.BindEnv("unifi_site")
 	viper.SetDefault("unifi_site", "default")
 	viper.BindEnv("unifi_ipv6")
@@ -79,6 +86,7 @@ func initConfig() {
 	viper.BindEnv("unifi_log_cleanup_user")
 	viper.SetDefault("unifi_log_cleanup_user", "root")
 	viper.BindEnv("unifi_log_cleanup_password")
+	viper.BindEnv("unifi_log_cleanup_password_file")
 	viper.BindEnv("unifi_log_cleanup_minutes")
 	viper.SetDefault("unifi_log_cleanup_minutes", 30)
 
@@ -94,7 +102,10 @@ func initConfig() {
 	}
 	zerolog.SetGlobalLevel(level)
 
-	crowdsecBouncerAPIKey = viper.GetString("crowdsec_bouncer_api_key")
+	crowdsecBouncerAPIKey, err = getSecretFromEnvOrFile("crowdsec_bouncer_api_key")
+	if err != nil {
+		log.Fatal().Err(err).Msg("failed to load CrowdSec API key")
+	}
 	if crowdsecBouncerAPIKey == "" {
 		log.Fatal().Msg("Crowdsec API key is not set")
 	}
@@ -111,9 +122,15 @@ func initConfig() {
 
 	unifiHost = viper.GetString("unifi_host")
 
-	unifiAPIKey = viper.GetString("unifi_api_key")
+	unifiAPIKey, err = getSecretFromEnvOrFile("unifi_api_key")
+	if err != nil {
+		log.Fatal().Err(err).Msg("failed to load UniFi API key")
+	}
 	unifiUsername = viper.GetString("unifi_user")
-	unifiPassword = viper.GetString("unifi_pass")
+	unifiPassword, err = getSecretFromEnvOrFile("unifi_pass")
+	if err != nil {
+		log.Fatal().Err(err).Msg("failed to load UniFi password")
+	}
 
 	if unifiAPIKey == "" && (unifiUsername == "" || unifiPassword == "") {
 		log.Fatal().Msg("Unifi API key or username/password is not set")
@@ -139,7 +156,10 @@ func initConfig() {
 
 	unifiLogCleanup = viper.GetBool("unifi_log_cleanup")
 	unifiLogCleanupUser = viper.GetString("unifi_log_cleanup_user")
-	unifiLogCleanupPassword = viper.GetString("unifi_log_cleanup_password")
+	unifiLogCleanupPassword, err = getSecretFromEnvOrFile("unifi_log_cleanup_password")
+	if err != nil {
+		log.Fatal().Err(err).Msg("failed to load UniFi audit log cleanup password")
+	}
 	unifiLogCleanupMinutes = viper.GetInt("unifi_log_cleanup_minutes")
 
 	if unifiLogCleanup && unifiLogCleanupPassword == "" {
@@ -147,13 +167,39 @@ func initConfig() {
 	}
 
 	if unifiLogCleanup && unifiLogCleanupMinutes <= 0 {
- 		log.Fatal().Msg("UNIFI_LOG_CLEANUP_MINUTES must be greater than 0 when UNIFI_LOG_CLEANUP is enabled")
- 	}
+		log.Fatal().Msg("UNIFI_LOG_CLEANUP_MINUTES must be greater than 0 when UNIFI_LOG_CLEANUP is enabled")
+	}
 
 	enableMetrics = viper.GetBool("enable_metrics")
 	crowdsecMetricsMinutes = viper.GetInt("crowdsec_metrics_minutes")
-	
+
 	if enableMetrics && crowdsecMetricsMinutes <= 0 {
 		log.Fatal().Msg("CROWDSEC_METRICS_MINUTES must be greater than 0 when ENABLE_METRICS is enabled")
 	}
+}
+
+func getSecretFromEnvOrFile(key string) (string, error) {
+	value := viper.GetString(key)
+	fileKey := key + "_file"
+	filePath := strings.TrimSpace(viper.GetString(fileKey))
+
+	if value != "" && filePath != "" {
+		return "", fmt.Errorf("both %s and %s are set", strings.ToUpper(key), strings.ToUpper(fileKey))
+	}
+
+	if filePath == "" {
+		return value, nil
+	}
+
+	content, err := os.ReadFile(filePath)
+	if err != nil {
+		return "", fmt.Errorf("failed to read %s: %w", strings.ToUpper(fileKey), err)
+	}
+
+	secret := strings.TrimRight(string(content), "\r\n")
+	if secret == "" {
+		return "", fmt.Errorf("%s points to an empty file", strings.ToUpper(fileKey))
+	}
+
+	return secret, nil
 }
