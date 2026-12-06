@@ -21,6 +21,81 @@ A CrowdSec Bouncer for Unifi appliance
 This repository aim to implement a [CrowdSec](https://doc.crowdsec.net/) bouncer for the routers of [Unifi](https://www.ui.com/) to block malicious IP to access your services.
 For this it leverages [Unifi API](https://ubntwiki.com/products/software/unifi-controller/api) to populate a dynamic Firewall Address List. Specically the Go Library [go-unifi](https://github.com/filipowm/go-unifi) is used.
 
+# Architecture
+
+## Flow Diagram
+
+```mermaid
+flowchart TD
+    A[Container starts] --> B[Load env config]
+    B --> C[Connect to CrowdSec LAPI<br/>with bouncer API key]
+    B --> D[Connect to UniFi API<br/>with API key or user/pass]
+
+    C --> E[Main sync loop<br/>every CROWDSEC_UPDATE_INTERVAL]
+    D --> E
+
+    E --> F[Fetch current decisions from CrowdSec]
+    F --> G[Filter decisions by origins<br/>optional CROWDSEC_ORIGINS]
+    G --> H[Split IPv4 / IPv6 decisions]
+    H --> I[Chunk by UNIFI_MAX_GROUP_SIZE]
+    I --> J[Update UniFi IP Groups]
+    J --> K[Create/Update UniFi firewall rules]
+    K --> L{UNIFI_POLICY_REORDERING?}
+    L -- yes --> M[Reorder policies to top priority]
+    L -- no --> N[Keep existing order]
+    M --> O[Wait for next interval]
+    N --> O
+    O --> E
+
+    B --> P{UNIFI_LOG_CLEANUP enabled?}
+    P -- yes --> Q[Periodic SSH cleanup of admin_activity_log]
+    P -- no --> R[No cleanup job]
+
+    B --> S{ENABLE_METRICS enabled?}
+    S -- yes --> T[Poll UniFi traffic flows periodically]
+    T --> U[Send remediation metrics to CrowdSec]
+    S -- no --> V[No metrics job]
+```
+
+## Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as CrowdSec LAPI
+    participant B as cs-unifi-bouncer
+    participant U as UniFi Controller
+    participant S as UniFi SSH (optional)
+
+    Note over B: Startup
+    B->>C: Authenticate with CROWDSEC_BOUNCER_API_KEY
+    B->>U: Authenticate with UNIFI_API_KEY or user/pass
+
+    loop Every CROWDSEC_UPDATE_INTERVAL
+        B->>C: Fetch active decisions
+        C-->>B: IPv4/IPv6 decisions
+        B->>B: Filter by CROWDSEC_ORIGINS (optional)
+        B->>B: Chunk by UNIFI_MAX_GROUP_SIZE
+        B->>U: Create/Update IP Groups
+        B->>U: Create/Update firewall rules
+        alt UNIFI_POLICY_REORDERING=true
+            B->>U: Reorder policies for higher priority
+        end
+    end
+
+    par Optional metrics path
+        loop Every CROWDSEC_METRICS_MINUTES
+            B->>U: Fetch traffic flows
+            B->>C: Send remediation metrics
+        end
+    and Optional log cleanup path
+        loop Every UNIFI_LOG_CLEANUP_MINUTES
+            B->>S: SSH login
+            B->>S: Cleanup admin_activity_log
+        end
+    end
+```
+
 # Acknowledgment
 
 This is a Fork of [funkolab/cs-mikrotik-bouncer](https://github.com/funkolab/cs-mikrotik-bouncer) and would not have been possible without this previous work
@@ -45,6 +120,30 @@ This is a Fork of [funkolab/cs-mikrotik-bouncer](https://github.com/funkolab/cs-
 For now, this web service is mainly thought to be used as a container.  
 If you need to build from source, you can get some inspiration from the Dockerfile.
 
+## Build the container
+
+There is no production `Dockerfile` at the repository root. For local Docker-based builds, use the test Dockerfile:
+
+```shell
+docker build -t cs-unifi-bouncer:local -f testing/Dockerfile .
+```
+
+Optional: build and push a multi-arch image with `buildx`:
+
+```shell
+docker buildx build \
+  --platform linux/amd64,linux/arm64 \
+  -t ghcr.io/<your-user>/cs-unifi-bouncer:latest \
+  -f testing/Dockerfile \
+  --push .
+```
+
+Production releases are built with [`ko`](https://ko.build/) (see `.github/workflows/container-release.yaml`):
+
+```shell
+ko build -B --platform=linux/amd64,linux/arm64,linux/arm .
+```
+
 ## Prerequisites
 
 You should have a Unifi appliance and a CrowdSec instance running.  
@@ -67,6 +166,7 @@ The bouncer configuration is made via environment variables:
 | Name                          | Description                                                                                                                                     | Default                 |       Required        |
 | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------- | :-------------------: |
 | `CROWDSEC_BOUNCER_API_KEY`    | CrowdSec bouncer API key required to be authorized to request local API                                                                         | `none`                  |          ✅           |
+| `CROWDSEC_BOUNCER_API_KEY_FILE` | Path to a file containing `CROWDSEC_BOUNCER_API_KEY` (use instead of `CROWDSEC_BOUNCER_API_KEY`)                                            | `none`                  |          ❌           |
 | `CROWDSEC_URL`                | Host and port of CrowdSec agent                                                                                                                 | `http://crowdsec:8080/` |          ✅           |
 | `CROWDSEC_ORIGINS`            | Space separated list of CrowdSec origins to filter from LAPI (EG: "crowdsec cscli")                                                             | `none`                  |          ❌           |
 | `CROWDSEC_UPDATE_INTERVAL`    | Interval Frequency Querying the Crowdsec API for changes to the blocklist.                                                                      | `5s`                    |          ❌           |
@@ -74,8 +174,10 @@ The bouncer configuration is made via environment variables:
 | `LOG_LEVEL`                   | Minimum log level for bouncer (`trace`, `debug`, `info`, `warn`, `error`, `fatal`, `panic`)                                                     | `info`                  |          ❌           |
 | `UNIFI_HOST`                  | Unifi appliance address                                                                                                                         | `none`                  |          ✅           |
 | `UNIFI_API_KEY`               | Unifi appliance API key                                                                                                                         | `none`                  |        ✅ / ❌        |
+| `UNIFI_API_KEY_FILE`          | Path to a file containing `UNIFI_API_KEY` (use instead of `UNIFI_API_KEY`)                                                                    | `none`                  |          ❌           |
 | `UNIFI_USER`                  | Unifi appliance username                                                                                                                        | `none`                  |        ✅ / ❌        |
 | `UNIFI_PASS`                  | Unifi appliance password                                                                                                                        | `none`                  |        ✅ / ❌        |
+| `UNIFI_PASS_FILE`             | Path to a file containing `UNIFI_PASS` (use instead of `UNIFI_PASS`)                                                                           | `none`                  |          ❌           |
 | `UNIFI_IPV6`                  | Enable / Disable IPv6 support                                                                                                                   | `true`                  |          ❌           |
 | `UNIFI_SITE`                  | Unifi Site Configuration in case of multiple sites                                                                                              | `default`               |          ❌           |
 | `UNIFI_MAX_GROUP_SIZE`        | UDM has a max IP Group size of 10'000 This might be different for other appliances                                                              | `10000`                 |          ❌           |
@@ -89,9 +191,12 @@ The bouncer configuration is made via environment variables:
 | `UNIFI_LOG_CLEANUP`           | Enable automatic cleanup of MongoDB audit log entries to prevent CPU overload (see [Troubleshooting](#mongodb-cpu-overload))                    | `false`                 |          ❌           |
 | `UNIFI_LOG_CLEANUP_USER`      | SSH username for audit log cleanup (usually `root` for UDM devices)                                                                             | `root`                  |          ❌           |
 | `UNIFI_LOG_CLEANUP_PASSWORD`  | SSH password for audit log cleanup                                                                                                              | `none`                  | ✅ if cleanup enabled |
+| `UNIFI_LOG_CLEANUP_PASSWORD_FILE` | Path to a file containing `UNIFI_LOG_CLEANUP_PASSWORD` (use instead of `UNIFI_LOG_CLEANUP_PASSWORD`)                                     | `none`                  |          ❌           |
 | `UNIFI_LOG_CLEANUP_MINUTES`   | How often (in minutes) the audit log cleanup runs and how far back (in minutes) it removes audit log entries                                    | `30`                    |          ❌           |
 | `ENABLE_METRICS`              | Enable reporting of remediation metrics (blocked requests and active decisions) to CrowdSec using UniFi traffic flows.                          | `false`                 |          ❌           |
 | `CROWDSEC_METRICS_MINUTES`    | How often (in minutes) to poll UniFi for new traffic flows and send metrics back to CrowdSec.                                                   | `15`                    |          ❌           |
+
+`*_FILE` variables are useful when mounting secrets from Docker/Kubernetes. For each secret, set either the environment variable or the corresponding `*_FILE` variable, not both.
 
 > **Metrics origin:** the bouncer currently reports every remediation metric with `origin=crowdsec`. The original decision origin (`CAPI`, `cscli`, `lists:...`) is not tracked yet, so per-origin breakdowns in the CrowdSec Console are approximate.
 

@@ -3,12 +3,21 @@ services:
   bouncer-unifi:
     image: ghcr.io/teifun2/cs-unifi-bouncer:latest
     container_name: bouncer-unifi
+    secrets:
+      - crowdsec_bouncer_api_key
+      - unifi_password
     environment:
-      CROWDSEC_BOUNCER_API_KEY: MyApiKey
+      CROWDSEC_BOUNCER_API_KEY_FILE: "/run/secrets/crowdsec_bouncer_api_key"
       CROWDSEC_URL: "http://crowdsec:8080/"
       UNIFI_HOST: "https://yourunifi:443"
       UNIFI_USER: "api"
-      UNIFI_PASS: "password"
+      UNIFI_PASS_FILE: "/run/secrets/unifi_password"
       # Only use this if your unifi instance does not have a proper certificate.
       # UNIFI_SKIP_TLS_VERIFY: "true"
     restart: unless-stopped
+
+secrets:
+  crowdsec_bouncer_api_key:
+    file: ./secrets/crowdsec_bouncer_api_key
+  unifi_password:
+    file: ./secrets/unifi_password
